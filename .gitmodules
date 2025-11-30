@@ -1,0 +1,6 @@
+[submodule "deps/reqwless"]
+	path = deps/reqwless
+	url = https://github.com/DK0280705/reqwless
+[submodule "deps/tsl2591-driver"]
+	path = deps/tsl2591-driver
+	url = https://github.com/DK0280705/tsl2591-driver.git

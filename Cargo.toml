@@ -1,0 +1,86 @@
+[package]
+edition = "2024"
+name = "hue-controller"
+rust-version = "1.88"
+version = "0.1.0"
+
+[[bin]]
+name = "hue-controller"
+path = "./src/bin/main.rs"
+
+[dependencies]
+embassy-net = { version = "0.7.1", features = [
+  "dhcpv4",
+  "medium-ethernet",
+  "tcp",
+  "udp",
+  #addition:
+  "dns",
+  "defmt",
+] }
+embassy-executor = "0.9.1"
+embassy-time = "0.5.0"
+
+esp-bootloader-esp-idf = { version = "0.4.0", features = ["esp32", "defmt"] }
+esp-hal = { version = "1.0.0", features = ["esp32", "unstable", "defmt"] }
+esp-rtos = { version = "0.2.0", features = [
+  "esp-alloc",
+  "esp-radio",
+  "esp32",
+  "embassy",
+  "defmt",
+] }
+esp-alloc = { version = "0.9.0", features = ["esp32", "defmt"] }
+esp-radio = { version = "0.17.0", features = [
+  "esp-alloc",
+  "esp32",
+  "unstable",
+  "wifi",
+  "defmt",
+] }
+esp-println = { version = "0.16.1", features = ["esp32", "defmt-espflash"] }
+esp-mbedtls = { git = "https://github.com/DK0280705/esp-mbedtls", features = [
+  "esp32",
+  "defmt",
+] }
+esp-backtrace = { version = "0.18.1", features = [
+  "esp32",
+  "panic-handler",
+  "halt-cores",
+  "custom-pre-backtrace",
+  "defmt",
+] }
+embedded-svc = { version = "0.28.1", default-features = false, features = [
+  "alloc",
+  "defmt",
+] }
+
+uuid = { version = "1.18.1", default-features = false, features = ["serde"] }
+serde = { version = "1.0.228", default-features = false, features = [
+  "derive",
+  "alloc",
+] }
+reqwless = { path = "deps/reqwless", version = "0.13.0", default-features = false, features = [
+  "esp-mbedtls",
+  "defmt",
+] }
+serde-json-core = { version = "0.6.0", features = ["custom-error-messages"] }
+tsl2591-driver = { path = "deps/tsl2591-driver" }
+defmt = { version = "1.0.0" }
+static_cell = "2.1.1"
+critical-section = "1.2.0"
+
+[profile.dev]
+# Rust debug is too slow.
+# For debug builds always builds with some optimization
+opt-level = "s"
+features = ["esp-alloc/internal-heap-stats"]
+
+[profile.release]
+codegen-units = 1        # LLVM can perform better optimizations using a single thread
+debug = 2
+debug-assertions = false
+incremental = false
+lto = 'fat'
+opt-level = 's'
+overflow-checks = false
