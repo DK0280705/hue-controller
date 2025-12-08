@@ -20,6 +20,7 @@ embassy-net = { version = "0.7.1", features = [
 ] }
 embassy-executor = "0.9.1"
 embassy-time = "0.5.0"
+embassy-sync = "0.7.2"
 
 esp-bootloader-esp-idf = { version = "0.4.0", features = ["esp32", "defmt"] }
 esp-hal = { version = "1.0.0", features = ["esp32", "unstable", "defmt"] }
@@ -32,7 +33,6 @@ esp-rtos = { version = "0.2.0", features = [
 ] }
 esp-alloc = { version = "0.9.0", features = ["esp32", "defmt"] }
 esp-radio = { version = "0.17.0", features = [
-  "esp-alloc",
   "esp32",
   "unstable",
   "wifi",
@@ -46,13 +46,21 @@ esp-mbedtls = { git = "https://github.com/DK0280705/esp-mbedtls", features = [
 esp-backtrace = { version = "0.18.1", features = [
   "esp32",
   "panic-handler",
-  "halt-cores",
   "custom-pre-backtrace",
+  "halt-cores",
   "defmt",
 ] }
 embedded-svc = { version = "0.28.1", default-features = false, features = [
   "alloc",
   "defmt",
+] }
+smoltcp = { version = "0.12.0", default-features = false, features = [
+  "proto-ipv4",
+  "socket-raw",
+  "socket-tcp",
+  "socket-udp",
+  "socket-dhcpv4",
+  "medium-ethernet",
 ] }
 
 uuid = { version = "1.18.1", default-features = false, features = ["serde"] }
@@ -66,15 +74,16 @@ reqwless = { path = "deps/reqwless", version = "0.13.0", default-features = fals
 ] }
 serde-json-core = { version = "0.6.0", features = ["custom-error-messages"] }
 tsl2591-driver = { path = "deps/tsl2591-driver" }
+lcd1602-driver = { path = "deps/lcd1602-driver" }
 defmt = { version = "1.0.0" }
 static_cell = "2.1.1"
 critical-section = "1.2.0"
+embedded-hal-bus = "0.3.0"
 
 [profile.dev]
 # Rust debug is too slow.
 # For debug builds always builds with some optimization
 opt-level = "s"
-features = ["esp-alloc/internal-heap-stats"]
 
 [profile.release]
 codegen-units = 1        # LLVM can perform better optimizations using a single thread
@@ -84,3 +93,19 @@ incremental = false
 lto = 'fat'
 opt-level = 's'
 overflow-checks = false
+
+[patch.crates-io]
+esp-alloc = { git = "https://github.com/esp-rs/esp-hal", branch = "main" }
+esp-backtrace = { git = "https://github.com/esp-rs/esp-hal", branch = "main" }
+esp-bootloader-esp-idf = { git = "https://github.com/esp-rs/esp-hal", branch = "main" }
+esp-config = { git = "https://github.com/esp-rs/esp-hal", branch = "main" }
+esp-hal = { git = "https://github.com/esp-rs/esp-hal", branch = "main" }
+esp-hal-procmacros = { git = "https://github.com/esp-rs/esp-hal", branch = "main" }
+esp-metadata-generated = { git = "https://github.com/esp-rs/esp-hal", branch = "main" }
+esp-phy= { git = "https://github.com/esp-rs/esp-hal", branch = "main" }
+esp-println = { git = "https://github.com/esp-rs/esp-hal", branch = "main" }
+esp-radio = { git = "https://github.com/esp-rs/esp-hal", branch = "main" }
+esp-radio-rtos-driver = { git = "https://github.com/esp-rs/esp-hal", branch = "main" }
+esp-rom-sys = { git = "https://github.com/esp-rs/esp-hal", branch = "main" }
+esp-rtos = { git = "https://github.com/esp-rs/esp-hal", branch = "main" }
+esp-sync = { git = "https://github.com/esp-rs/esp-hal", branch = "main" }

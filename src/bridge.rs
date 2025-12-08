@@ -1,11 +1,14 @@
-use alloc::{vec::Vec};
+use alloc::vec::Vec;
+use core::fmt::{Display, Write};
+use core::net::SocketAddrV4;
 use defmt::{error, info};
 use embassy_executor::{Spawner, task};
 use embassy_net::dns::DnsSocket;
 use embassy_net::udp::{UdpSocket, PacketMetadata};
 use embassy_net::{Ipv4Address, Stack, IpEndpoint};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer, with_timeout};
-use core::fmt::Write;
 use reqwless::{client::{HttpClient, HttpResource}, request::RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json_core::heapless::String;
@@ -14,6 +17,44 @@ const HEADERS: [(&str, &str); 2] = [
     ("Content-Type", "application/json"),
     ("hue-application-key", env!("HUE_APPLICATION_KEY")),
 ];
+
+static TOGGLE_SIGNAL: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+
+const MDNS_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Address::new(224, 0, 0, 251), 5353);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
+pub enum LightState {
+    Off,
+    On,
+}
+
+impl From<bool> for LightState {
+    fn from(value: bool) -> Self {
+        if value {
+            LightState::On
+        } else {
+            LightState::Off
+        }
+    }
+}
+
+impl From<LightState> for bool {
+    fn from(value: LightState) -> Self {
+        match value {
+            LightState::On => true,
+            LightState::Off => false,
+        }
+    }
+}
+
+impl Display for LightState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            LightState::On => write!(f, "On"),
+            LightState::Off => write!(f, "Off"),
+        }
+    }
+}
 
 #[derive(Deserialize, Serialize, Clone)]
 pub struct On {
@@ -40,22 +81,6 @@ type Client = HttpClient<
     embassy_net::tcp::client::TcpClient<'static, 1, 4096, 4096>,
     DnsSocket<'static>
 >;
-
-pub fn init(
-    spawner: &Spawner,
-    http_client: &'static mut Client,
-    stack: Stack<'static>,
-) { 
-    spawner.spawn(runner(http_client, stack))
-        .expect("Failed to spawn bridge runner");
-}
-
-use critical_section::Mutex;
-use core::cell::RefCell;
-static TURN_ON: Mutex<RefCell<bool>> = Mutex::new(RefCell::new(false));
-
-const MDNS_PORT: u16 = 5353;
-const MDNS_ADDR: Ipv4Address = Ipv4Address::new(224, 0, 0, 251);
 
 pub const fn build_mdns_query() -> [u8; 33] {
     const HEADER: [u8; 12] = [
@@ -100,18 +125,13 @@ pub async fn find_bridge_ip(stack: Stack<'static>) -> Option<Ipv4Address> {
         &mut tx_buffer,
     );
 
-    // Bind to 5353 to receive multicast responses (if supported/configured)
-    // or ephemeral to receive unicast responses.
-    // Trying ephemeral first as it's safer.
     if let Err(e) = socket.bind(0) {
         error!("Failed to bind UDP socket: {}", e);
         return None;
     }
 
-    let endpoint = IpEndpoint::new(MDNS_ADDR.into(), MDNS_PORT);
-
     info!("Sending mDNS query...");
-    if let Err(e) = socket.send_to(&build_mdns_query(), endpoint).await {
+    if let Err(e) = socket.send_to(&build_mdns_query(), IpEndpoint::from(MDNS_ADDR)).await {
         error!("Failed to send mDNS query: {}", e);
         return None;
     }
@@ -120,7 +140,6 @@ pub async fn find_bridge_ip(stack: Stack<'static>) -> Option<Ipv4Address> {
     let mut buf = [0u8; 1024];
     match with_timeout(Duration::from_secs(1), socket.recv_from(&mut buf)).await {
         Ok(Ok((len, from))) => {
-            info!("Received {} bytes from {}", len, from);
             // Let's check if the packet contains "hue".
             let data = &buf[..len];
             // Simple heuristic search
@@ -140,27 +159,38 @@ pub async fn find_bridge_ip(stack: Stack<'static>) -> Option<Ipv4Address> {
     None
 }
 
+pub fn init(
+    spawner: &Spawner,
+    http_client: &'static mut Client,
+    stack: Stack<'static>,
+) { 
+    spawner.spawn(runner(http_client, stack))
+        .expect("BridgeRunner");
+}
 
 #[task]
 async fn runner(client: &'static mut Client, stack: Stack<'static>) {
+    let mut last_signal = None;
     loop {
+        crate::wifi::wait_for_connection(&stack).await;
+
         let bridge_ip = loop {
             if let Some(ip) = find_bridge_ip(stack).await {
                 info!("Found Hue Bridge at {}", ip);
                 break ip;
             }
             info!("Hue Bridge not found, retrying...");
-            Timer::after(Duration::from_secs(5)).await;
+            Timer::after_secs(5).await;
         };
 
         let mut url: String<64> = String::new();
-        write!(url, "https://{}", bridge_ip).unwrap();
+        write!(url, "https://{}/clip/v2", bridge_ip).unwrap();
 
         let mut http = match client.resource(&url).await {
             Ok(client) => client,
             Err(e) => {
                 error!("Hue Bridge connect failed: {}", e);
-                Timer::after(Duration::from_secs(2)).await;
+                Timer::after_secs(5).await;
                 continue;
             }
         };
@@ -173,24 +203,17 @@ async fn runner(client: &'static mut Client, stack: Stack<'static>) {
             }
         };
 
-        toggle_lights(bridge_home.on.on);
-
-        let mut last_turn_on = bridge_home.on.on;
+        last_signal
+            .inspect(|value| TOGGLE_SIGNAL.signal(*value));
 
         loop {
-            Timer::after(Duration::from_secs(1)).await;
-            let turn_on = critical_section::with(|cs| {
-                *TURN_ON.borrow(cs).borrow()
-            });
-
-            if turn_on == last_turn_on {
-                continue;
-            }
-            last_turn_on = turn_on;
+            let turn_on = TOGGLE_SIGNAL.wait().await;
+            last_signal = Some(turn_on);
 
             match with_timeout(Duration::from_secs(5), fetch_light_group(&mut http, &mut bridge_home)).await {
                 Ok(Err(e)) => {
                     error!("Hue Bridge failure: {}", e);
+                    break;
                 }
                 Err(e) => {
                     error!("Hue Bridge timeout: {}", e);
@@ -204,15 +227,25 @@ async fn runner(client: &'static mut Client, stack: Stack<'static>) {
             }
             
             info!("Turning lights {}", if turn_on { "ON" } else { "OFF" });
-            if let Err(e) = with_timeout(Duration::from_secs(5), toggle_light_group(&mut http, &mut bridge_home, turn_on)).await {
-                error!("Hue Bridge timeout: {}", e);
-                break;
+            match with_timeout(Duration::from_secs(5), toggle_light_group(&mut http, &mut bridge_home, turn_on)).await {
+                Ok(Err(e)) => {
+                    error!("Hue Bridge failure: {}", e);
+                    break;
+                }
+                Err(e) => {
+                    error!("Hue Bridge timeout: {}", e);
+                    break;
+                }
+                _ => {}
             }
         }
     }
 }
 
-
+pub fn toggle_lights(on: LightState) {
+    info!("Signaling to turn lights {}", on);
+    TOGGLE_SIGNAL.signal(on.into());
+}
 
 pub async fn fetch_light_group<>(
     http: &mut Http<'_>,
@@ -224,19 +257,13 @@ pub async fn fetch_light_group<>(
     Ok(())
 }
 
-pub fn toggle_lights(on: bool) {
-    critical_section::with(|cs| {
-        *TURN_ON.borrow(cs).borrow_mut() = on;
-    });
-}
-
 pub async fn get_light_groups(http: &mut Http<'_>) -> Result<Vec<GroupedLight>, reqwless::Error> {
     // Safety: this buffer is only accessed from this async task before await points
     // that yield control back to the executor, so we ensure exclusive access.
     let mut buffer = [0u8; 4096]; 
 
     let http_req = http
-        .get("/clip/v2/resource/grouped_light")
+        .get("/resource/grouped_light")
         .headers(&HEADERS);
 
     let response = http_req.send(&mut buffer).await?;
@@ -253,8 +280,8 @@ pub async fn get_light_group(http: &mut Http<'_>, group_id: &uuid::Uuid) -> Resu
     // that yield control back to the executor, so we ensure exclusive access.
     let mut buffer = [0u8; 4096]; 
 
-    let mut url: String<128> = String::new();
-    write!(url, "/clip/v2/resource/grouped_light/{}", group_id).unwrap();
+    let mut url: String<64> = String::new();
+    write!(url, "/resource/grouped_light/{}", group_id).unwrap();
 
     let http_req = http
         .get(&url) 
@@ -273,19 +300,15 @@ pub async fn toggle_light_group(
     group: &mut GroupedLight,
     on: bool,
 ) -> Result<(), reqwless::Error> {
-    group.on.on = on;
-
-    let mut buffer = [0u8; 4096]; 
-
-    #[derive(Serialize)]
-    struct Body {
-        on: On,
-    }
-    let body: String<32> = serde_json_core::to_string(&Body { on: On { on } }).unwrap();
     
-    let mut url: String<128> = String::new();
-    write!(url, "/clip/v2/resource/grouped_light/{}", group.id).unwrap();
+    let mut buffer = [0u8; 4096]; 
+    
+    let mut body: String<24> = String::new();
+    write!(body, "{{\"on\":{{\"on\":{}}}}}", if on { "true" } else { "false" }).unwrap();
 
+    let mut url: String<64> = String::new();
+    write!(url, "/resource/grouped_light/{}", group.id).unwrap();
+    
     let http_req = http
         .put(&url) 
         .headers(&HEADERS)
@@ -293,5 +316,6 @@ pub async fn toggle_light_group(
     let response = http_req.send(&mut buffer).await?;
     let _ = response.body().discard().await?;
 
+    group.on.on = on;
     Ok(())
 }

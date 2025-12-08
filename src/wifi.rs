@@ -1,49 +1,38 @@
 use alloc::string::ToString;
 use embassy_executor::{task, Spawner};
 use embassy_net::{self, DhcpConfig, Runner, Stack, StackResources};
-use embassy_time::{Duration, Timer};
+use embassy_time::Timer;
 use esp_hal::rng::Rng;
-use esp_radio::wifi::{ClientConfig, ModeConfig, WifiController, WifiDevice, WifiStaState};
+use esp_radio::wifi::{ModeConfig, WifiController, WifiDevice, WifiError, WifiStationState, sta::StationConfig};
 use defmt::{info, error};
 use crate::make_static;
 
 const SSID: &str = env!("SSID_NAME");
 const PASSWORD: &str = env!("SSID_PASS");
 
+pub fn is_connected() -> bool {
+    esp_radio::wifi::station_state() == WifiStationState::Connected
+}
+
 pub async fn wait_for_connection(stack: &embassy_net::Stack<'static>) {
-    loop {
-        if stack.is_link_up() {
-            break;
-        }
-        Timer::after(Duration::from_millis(500)).await;
-    }
-    loop {
-        if let Some(config) = stack.config_v4() {
-            info!("Got IP: {}", config.address);
-            break;
-        }
-        Timer::after(Duration::from_millis(500)).await;
-    }
+    stack.wait_link_up().await; 
+    stack.wait_config_up().await;
 }
 
 pub fn init(
     spawner: &Spawner,
     wifi_peripheral: esp_hal::peripherals::WIFI<'static>,
-) -> Stack<'static> {
-    let radio_init = &*make_static!(
-        esp_radio::Controller<'static>,
-        esp_radio::init().expect("Failed to initialize Wi-Fi/BLE controller")
-    );
-    let (wifi_controller, interfaces) =
-        esp_radio::wifi::new(&radio_init, wifi_peripheral, Default::default())
-            .expect("Failed to initialize Wi-Fi controller");
+) -> Result<Stack<'static>, WifiError> {
+    let (wifi_controller, interfaces) = esp_radio::wifi::new(
+        wifi_peripheral,
+        Default::default()
+    )?;
 
-    let wifi_interface = interfaces.sta;
+    let wifi_interface = interfaces.station;
 
     let rng = Rng::new();
     
-    let dhcp_config = DhcpConfig::default();
-    let config = embassy_net::Config::dhcpv4(dhcp_config);
+    let config = embassy_net::Config::dhcpv4(DhcpConfig::default());
 
     let (stack, runner) = embassy_net::new(
         wifi_interface,
@@ -54,63 +43,69 @@ pub fn init(
 
     spawner
         .spawn(connection_handler(wifi_controller))
-        .expect("Failed to spawn connection handler");
+        .expect("ConnectionHandler");
     spawner
         .spawn(network_runner(runner))
-        .expect("Failed to spawn network runner");
+        .expect("Runner");
 
-    stack
+    Ok(stack)
 }
 
 #[task]
-pub async fn connection_handler(mut wifi_controller: WifiController<'static>) {
+async fn connection_handler(mut wifi_controller: WifiController<'static>) {
     loop {
-        match esp_radio::wifi::sta_state() {
-            WifiStaState::Connected => {
+        match esp_radio::wifi::station_state() {
+            WifiStationState::Connected => {
                 wifi_controller
-                    .wait_for_event(esp_radio::wifi::WifiEvent::StaDisconnected)
+                    .wait_for_event(esp_radio::wifi::WifiEvent::StationDisconnected)
                     .await;
-                Timer::after(Duration::from_secs(1)).await;
+                Timer::after_secs(5).await;
             }
             _ => {}
         }
 
         if !matches!(wifi_controller.is_started(), Ok(true)) {
-            let client_config = ModeConfig::Client(
-                ClientConfig::default()
+            info!("Starting Wifi Controller");
+            let station_config = ModeConfig::Station(
+                StationConfig::default()
                     .with_ssid(SSID.to_string())
                     .with_password(PASSWORD.to_string()),
             );
 
             wifi_controller
-                .set_config(&client_config)
-                .expect("Failed to set Wi-Fi config");
+                .set_config(&station_config)
+                .expect("WifiConfig");
             wifi_controller
                 .start_async()
                 .await
-                .expect("Failed to start Wi-Fi controller");
-
-            let scan_config = esp_radio::wifi::ScanConfig::default().with_max(10);
-            let result = wifi_controller.scan_with_config_async(scan_config).await;
-
-            if result.is_err() {
-                error!("Wi-Fi scan failed: {}", result.err());
-                continue;
-            }
+                .expect("WifiStart"); 
         }
+
+        let scan_config = esp_radio::wifi::scan::ScanConfig::default().with_max(10);
+        let result = wifi_controller.scan_with_config_async(scan_config).await;
+
+        if let Ok(networks) = result {
+            for network in networks.iter() {
+                info!("Found network: SSID: {}", network.ssid); 
+            }
+        } else {
+            error!("Wi-Fi scan returned no networks");
+            continue;
+        };
+        
         match wifi_controller.connect_async().await {
             Ok(_) => {
                 info!("Connected to Wi-Fi");
             }
             Err(e) => {
                 error!("Failed to connect to Wi-Fi: {}", e);
-                Timer::after(Duration::from_secs(5)).await;
+                Timer::after_secs(5).await;
             }
         }
     }
 }
 
 #[task]
-pub async fn network_runner(mut runner: Runner<'static, WifiDevice<'static>>) -> ! {
+async fn network_runner(mut runner: Runner<'static, WifiDevice<'static>>) {
     runner.run().await
 }

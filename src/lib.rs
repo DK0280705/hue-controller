@@ -5,7 +5,7 @@
 extern crate alloc;
 
 pub mod bridge;
-pub mod tsl;
+pub mod i2c;
 pub mod wifi;
 
 #[macro_export]
