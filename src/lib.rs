@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod bridge;
 pub mod i2c;
 pub mod wifi;
+pub mod rmt;
 
 #[macro_export]
 macro_rules! make_static {

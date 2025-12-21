@@ -23,20 +23,17 @@ pub fn init(
     spawner: &Spawner,
     wifi_peripheral: esp_hal::peripherals::WIFI<'static>,
 ) -> Result<Stack<'static>, WifiError> {
-    let (wifi_controller, interfaces) = esp_radio::wifi::new(
+    let (mut wifi_controller, interfaces) = esp_radio::wifi::new(
         wifi_peripheral,
         Default::default()
     )?;
-
-    let wifi_interface = interfaces.station;
+    wifi_controller.set_power_saving(esp_radio::wifi::PowerSaveMode::Minimum)?;
 
     let rng = Rng::new();
     
-    let config = embassy_net::Config::dhcpv4(DhcpConfig::default());
-
     let (stack, runner) = embassy_net::new(
-        wifi_interface,
-        config,
+        interfaces.station,
+        embassy_net::Config::dhcpv4(DhcpConfig::default()),
         make_static!(StackResources<3>, StackResources::<3>::new()),
         rng.random() as u64 | ((rng.random() as u64) << 32),
     );

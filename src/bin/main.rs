@@ -6,18 +6,19 @@
     holding buffers for the duration of a data transfer."
 )]
 
-use core::{ptr::addr_of_mut};
+use core::ptr::addr_of_mut;
 use defmt::info;
 use embassy_executor::Spawner;
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embassy_time::{Duration, Timer, with_timeout};
 use esp_hal::{
-    clock::CpuClock, gpio::{Input, InputConfig, Io, Level, Output, OutputConfig}, handler, i2c::master::{Config, I2c}, interrupt::software::SoftwareInterruptControl, ram, time::Rate, timer::timg::TimerGroup
+    clock::CpuClock, gpio::{Input, InputConfig, Io, Level, Output, OutputConfig}, handler, i2c::master::{Config, I2c}, interrupt::software::SoftwareInterruptControl, ram, rmt::{PulseCode, Rmt, RxChannelConfig, RxChannelCreator}, time::Rate, timer::timg::TimerGroup
 };
 use hue_controller::{
-    bridge::{self, LightState, toggle_lights},
+    bridge::{self, LightState, signal},
     i2c::{self, I2cDevice, Module},
     make_static, wifi,
+    rmt,
 };
 // Use panic handler from esp-backtrace
 use esp_backtrace as _;
@@ -122,6 +123,21 @@ async fn main(spawner: Spawner) -> ! {
     let mut pir_sensor = Input::new(peripherals.GPIO13, InputConfig::default());
     pir_sensor.listen(esp_hal::gpio::Event::RisingEdge);
 
+    let rmt = Rmt::new(peripherals.RMT, Rate::from_mhz(80))
+        .expect("RMTInit")
+        .into_async();
+
+    // Set RMT tick to ~1us so NEC durations (560us, 1690us, 9ms) fit in u16 lengths.
+    // Add a small glitch filter and an idle timeout to terminate a frame.
+    let rx_config = RxChannelConfig::default()
+        .with_clk_divider(80) // 80MHz / 80 ≈ 1MHz tick => 1us per tick
+        .with_filter_threshold(200) // ignore pulses shorter than 200us
+        .with_idle_threshold(20_000); // end frame after 20ms idle
+
+    let mut rx_channel = rmt.channel0.configure_rx(&rx_config)
+        .expect("RMTChannelConfig")
+        .with_pin(peripherals.GPIO18);
+
     unsafe {
         SRS_BUTTON = Some(srs_button);
         PIR_SENSOR = Some(pir_sensor);
@@ -158,26 +174,86 @@ async fn main(spawner: Spawner) -> ! {
         lcd1602_driver::Config::default(),
     );
 
-    app_task(Modules {
-        tsl_module,
-        lcd_module,
-    })
-    .await
-}
+    use static_cell::StaticCell;
+    use esp_hal::system::Stack;
+    static APP_CORE_STACK: StaticCell<Stack<8192>> = StaticCell::new();
+    let app_core_stack = APP_CORE_STACK.init(Stack::new());
+    esp_rtos::start_second_core(
+        peripherals.CPU_CTRL,
+        sw_int.software_interrupt1,
+        app_core_stack,
+        move || {
+            use esp_rtos::embassy::Executor;
+            static EXECUTOR: static_cell::StaticCell<Executor> = static_cell::StaticCell::new();
+            let executor = EXECUTOR.init(Executor::new());
+            executor.run(|spawner| {
+                spawner.spawn(app_task(Modules {
+                    tsl_module,
+                    lcd_module,
+                })).expect("AppTask");
+            });
+        }
+    );
 
-async fn app_task(mut ctx: Modules) -> ! {
-    let mut last_light_state = LightState::Off;
-
-    let mut is_modules_disabled = false;
+    let mut data = [PulseCode::default(); 48];
 
     loop {
-        match with_timeout(Duration::from_secs(600), SIGNAL.wait()).await  {
+        rx_channel.receive(&mut data).await.ok();
+        match rmt::decode_nec(&data, 1_000_000) {
+            Ok(frame) => {
+                let Some(key) = rmt::RemoteKey::from_cmd(frame.cmd) else {
+                    continue;
+                };
+                info!("IR key: {:?}", key);
+                match key {
+                    rmt::RemoteKey::Num1 => {
+                        signal(bridge::SignalCommand::ChangeScene(0));
+                    }
+                    rmt::RemoteKey::Num2 => {
+                        signal(bridge::SignalCommand::ChangeScene(1));
+                    }
+                    rmt::RemoteKey::Num3 => {
+                        signal(bridge::SignalCommand::ChangeScene(2));
+                    }
+                    rmt::RemoteKey::Num4 => {
+                        signal(bridge::SignalCommand::ChangeScene(3));
+                    }
+                    rmt::RemoteKey::Num5 => {
+                        signal(bridge::SignalCommand::ChangeScene(4));
+                    }
+                    rmt::RemoteKey::Num6 => {
+                        signal(bridge::SignalCommand::ChangeScene(5));
+                    }
+                    rmt::RemoteKey::Num7 => {
+                        signal(bridge::SignalCommand::ChangeScene(6));
+                    }
+                    rmt::RemoteKey::Num8 => {
+                        signal(bridge::SignalCommand::ChangeScene(7));
+                    }
+                    rmt::RemoteKey::Num9 => {
+                        signal(bridge::SignalCommand::ChangeScene(8));
+                    }
+                    _ => {}
+                }
+            }
+            Err(e) => info!("IR decode error: {}", e),
+        }
+    }
+}
+
+#[embassy_executor::task]
+async fn app_task(mut ctx: Modules) -> ! {
+    let mut last_light_state = LightState::Off;
+    let mut minutes_tick: u32 = 0;
+
+    loop {
+        match with_timeout(Duration::from_secs(60), SIGNAL.wait()).await  {
             Ok(is_srs) => {
-                if is_modules_disabled {
+                if minutes_tick > 0 {
                     ctx.tsl_module.with_driver(|driver| driver.enable(Default::default())).ok();
                     ctx.lcd_module.with_driver(|driver| driver.set_backlight(true)).ok();
-                    is_modules_disabled = false;
-                }
+                    minutes_tick = 0;
+                };
 
                 loop {
                     if wifi::is_connected() {
@@ -198,14 +274,14 @@ async fn app_task(mut ctx: Modules) -> ! {
                 let is_gloomy = lux < 20.0;
                 let is_bright = lux > 40.0;
 
-                if let Some(state) = match (is_bright, is_gloomy) {
+                if let Some(desired_state) = match (is_bright, is_gloomy) {
                     (true, _) => Some(LightState::Off),
                     (_, true) => Some(LightState::On),
                     _ => None,
                 } {
-                    if is_srs || state != last_light_state {
-                        toggle_lights(state);
-                        last_light_state = state;
+                    if is_srs || desired_state != last_light_state {
+                        signal(bridge::SignalCommand::ToggleLights(desired_state));
+                        last_light_state = desired_state;
                     }
                 }
 
@@ -221,10 +297,20 @@ async fn app_task(mut ctx: Modules) -> ! {
                 }).ok();
             },
             Err(_) => {
-                toggle_lights(LightState::On);
-                ctx.tsl_module.with_driver(|driver| driver.disable()).ok();
-                ctx.lcd_module.with_driver(|driver| driver.set_backlight(false)).ok();
-                is_modules_disabled = true;
+                match minutes_tick {
+                    0 => {
+                        ctx.lcd_module.with_driver(|driver| driver.set_backlight(false)).ok();
+                        ctx.tsl_module.with_driver(|driver| driver.disable()).ok();
+                    }
+                    n if n >= 30 => { // After 10 minutes of inactivity, turn off lights
+                        if last_light_state != LightState::Off {
+                            signal(bridge::SignalCommand::ToggleLights(LightState::Off));
+                            last_light_state = LightState::Off;
+                        }
+                    }
+                    _ => {}
+                }
+                minutes_tick += 1;
             }
         }; 
     }

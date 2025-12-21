@@ -18,9 +18,15 @@ const HEADERS: [(&str, &str); 2] = [
     ("hue-application-key", env!("HUE_APPLICATION_KEY")),
 ];
 
-static TOGGLE_SIGNAL: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+static SIGNAL: Signal<CriticalSectionRawMutex, SignalCommand> = Signal::new();
 
 const MDNS_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Address::new(224, 0, 0, 251), 5353);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
+pub enum SignalCommand {
+    ToggleLights(LightState),
+    ChangeScene(u8),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
 pub enum LightState {
@@ -65,6 +71,11 @@ pub struct On {
 pub struct GroupedLight {
     pub id: uuid::Uuid,
     pub on: On,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+pub struct Scene {
+    pub id: uuid::Uuid,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -195,7 +206,7 @@ async fn runner(client: &'static mut Client, stack: Stack<'static>) {
             }
         };
 
-        let mut bridge_home = match get_light_groups(&mut http).await {
+        let mut bridge_home = match get_groups(&mut http).await {
             Ok(groups) => groups[0].clone(),
             Err(e) => {
                 error!("Hue Bridge get groups failed: {}", e);
@@ -203,38 +214,64 @@ async fn runner(client: &'static mut Client, stack: Stack<'static>) {
             }
         };
 
-        last_signal
-            .inspect(|value| TOGGLE_SIGNAL.signal(*value));
+        let scenes = match get_scenes(&mut http).await {
+            Ok(scenes) => scenes,
+            Err(e) => {
+                error!("Hue Bridge get scenes failed: {}", e);
+                continue;
+            }
+        };
+
+        last_signal.inspect(|value| SIGNAL.signal(*value));
 
         loop {
-            let turn_on = TOGGLE_SIGNAL.wait().await;
-            last_signal = Some(turn_on);
+            last_signal = with_timeout(Duration::from_secs(60), SIGNAL.wait()).await.ok();
 
-            match with_timeout(Duration::from_secs(5), fetch_light_group(&mut http, &mut bridge_home)).await {
+            info!("Fetching light groups");
+            match with_timeout(Duration::from_secs(5), fetch_group(&mut http, &mut bridge_home)).await {
                 Ok(Err(e)) => {
                     error!("Hue Bridge failure: {}", e);
                     break;
                 }
-                Err(e) => {
-                    error!("Hue Bridge timeout: {}", e);
+                Err(_) => {
+                    error!("Hue Bridge timeout");
                     break;
                 }
                 _ => {}
             }
 
-            if bridge_home.on.on == turn_on {
-                continue;
-            }
-            
-            info!("Turning lights {}", if turn_on { "ON" } else { "OFF" });
-            match with_timeout(Duration::from_secs(5), toggle_light_group(&mut http, &mut bridge_home, turn_on)).await {
-                Ok(Err(e)) => {
-                    error!("Hue Bridge failure: {}", e);
-                    break;
+            match last_signal {
+                Some(SignalCommand::ChangeScene(scene_index)) => {
+                    info!("Changing to scene {}", scene_index);
+                    if scene_index as usize >= scenes.len() {
+                        info!("Scene index {} out of range", scene_index);
+                        continue;
+                    }
+                    match with_timeout(Duration::from_secs(5), toggle_scene(&mut http, &scenes[scene_index as usize])).await {
+                        Ok(Err(e)) => {
+                            error!("Hue Bridge failure: {}", e);
+                            break;
+                        }
+                        Err(e) => {
+                            error!("Hue Bridge timeout: {}", e);
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
-                Err(e) => {
-                    error!("Hue Bridge timeout: {}", e);
-                    break;
+                Some(SignalCommand::ToggleLights(turn_on)) if bridge_home.on.on != turn_on.into() => {
+                    info!("Toggling lights {}", if turn_on.into() { "ON" } else { "OFF" });
+                    match with_timeout(Duration::from_secs(5), toggle_group(&mut http, &mut bridge_home, turn_on.into())).await {
+                        Ok(Err(e)) => {
+                            error!("Hue Bridge failure: {}", e);
+                            break;
+                        }
+                        Err(e) => {
+                            error!("Hue Bridge timeout: {}", e);
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
                 _ => {}
             }
@@ -242,22 +279,22 @@ async fn runner(client: &'static mut Client, stack: Stack<'static>) {
     }
 }
 
-pub fn toggle_lights(on: LightState) {
-    info!("Signaling to turn lights {}", on);
-    TOGGLE_SIGNAL.signal(on.into());
+pub fn signal(cmd: SignalCommand) {
+    info!("Bridge signal: {:?}", cmd);
+    SIGNAL.signal(cmd);
 }
 
-pub async fn fetch_light_group<>(
+pub async fn fetch_group<>(
     http: &mut Http<'_>,
     group: &mut GroupedLight,
 ) -> Result<(), reqwless::Error> {
-    get_light_group(http, &group.id).await.map(|g| {
+    get_group(http, &group.id).await.map(|g| {
         *group = g;
     })?;
     Ok(())
 }
 
-pub async fn get_light_groups(http: &mut Http<'_>) -> Result<Vec<GroupedLight>, reqwless::Error> {
+pub async fn get_groups(http: &mut Http<'_>) -> Result<Vec<GroupedLight>, reqwless::Error> {
     // Safety: this buffer is only accessed from this async task before await points
     // that yield control back to the executor, so we ensure exclusive access.
     let mut buffer = [0u8; 4096]; 
@@ -275,7 +312,7 @@ pub async fn get_light_groups(http: &mut Http<'_>) -> Result<Vec<GroupedLight>, 
     Ok(content.data)
 }
 
-pub async fn get_light_group(http: &mut Http<'_>, group_id: &uuid::Uuid) -> Result<GroupedLight, reqwless::Error> {
+pub async fn get_group(http: &mut Http<'_>, group_id: &uuid::Uuid) -> Result<GroupedLight, reqwless::Error> {
     // Safety: this buffer is only accessed from this async task before await points
     // that yield control back to the executor, so we ensure exclusive access.
     let mut buffer = [0u8; 4096]; 
@@ -295,7 +332,7 @@ pub async fn get_light_group(http: &mut Http<'_>, group_id: &uuid::Uuid) -> Resu
     Ok(content.data.into_iter().next().unwrap())
 }
 
-pub async fn toggle_light_group(
+pub async fn toggle_group(
     http: &mut Http<'_>,
     group: &mut GroupedLight,
     on: bool,
@@ -303,11 +340,11 @@ pub async fn toggle_light_group(
     
     let mut buffer = [0u8; 4096]; 
     
-    let mut body: String<24> = String::new();
-    write!(body, "{{\"on\":{{\"on\":{}}}}}", if on { "true" } else { "false" }).unwrap();
-
     let mut url: String<64> = String::new();
     write!(url, "/resource/grouped_light/{}", group.id).unwrap();
+
+    let mut body: String<24> = String::new();
+    write!(body, "{{\"on\":{{\"on\":{}}}}}", if on { "true" } else { "false" }).unwrap();
     
     let http_req = http
         .put(&url) 
@@ -317,5 +354,41 @@ pub async fn toggle_light_group(
     let _ = response.body().discard().await?;
 
     group.on.on = on;
+    Ok(())
+}
+
+pub async fn get_scenes(http: &mut Http<'_>) -> Result<Vec<Scene>, reqwless::Error> {
+    // Safety: this buffer is only accessed from this async task before await points
+    // that yield control back to the executor, so we ensure exclusive access.
+    let mut buffer = [0u8; 16384]; 
+
+    let http_req = http
+        .get("/resource/scene")
+        .headers(&HEADERS);
+
+    let response = http_req.send(&mut buffer).await?;
+    
+    let (content, _) = serde_json_core::from_slice::<HueResponse<Scene>>(
+        response.body().read_to_end().await?
+    ).map_err(|_| reqwless::Error::Codec)?;
+    
+    Ok(content.data)
+}
+
+pub async fn toggle_scene(http: &mut Http<'_>, scene: &Scene) -> Result<(), reqwless::Error> {
+    let mut buffer = [0u8; 4096]; 
+    
+    let mut url: String<64> = String::new();
+    write!(url, "/resource/scene/{}", scene.id).unwrap();
+
+    let body = b"{\"recall\":{\"action\":\"active\"}}";
+    
+    let http_req = http
+        .put(&url) 
+        .headers(&HEADERS)
+        .body(body.as_slice());
+    let response = http_req.send(&mut buffer).await?;
+    let _ = response.body().discard().await?;
+
     Ok(())
 }
